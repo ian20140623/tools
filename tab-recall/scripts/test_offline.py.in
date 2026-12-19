@@ -58,6 +58,12 @@ class Fake:
                     hostId="local", paneKey="pane-" + uid, lastAssistantMessage=SECRET)
         if uid == OTHER:
             data.update(state="working", hasDraft=True)
+            if self.opens and self.mode == "other_moved":
+                data["paneKey"] = "new"
+            if self.opens and self.mode == "other_replaced":
+                data["orcaSessionId"] = "replacement"
+            if self.opens and self.mode == "other_progress":
+                data.update(state="done", hasDraft=False, lastAssistantMessage="new")
             if self.mode == "pane_alias":
                 data.update(paneKey="pane-" + HOME)
         if uid == A:
@@ -78,6 +84,24 @@ class Fake:
         if args == ["bot", "chats", "--all", "--bot", BOT]:
             chats = [dict(id=uid, title=TARGETS.get(uid, ("",))[0], closed=False,
                           home=uid == HOME, lastSaid=SECRET) for uid in (A, B, C, HOME, OTHER)]
+            if m == "roster_working":
+                chats[0]["isWorking"] = True
+            if m == "roster_session":
+                chats[0]["sessionId"] = OTHER
+            if m == "closed_with_pane" or (post and m == "still_closed"):
+                chats[0]["closed"] = True
+            if post:
+                if m in ("other_gone", "other_chat_gone"):
+                    chats.pop()
+                if m == "other_closed":
+                    chats[-1]["closed"] = True
+                if m == "other_session":
+                    chats[-1]["sessionId"] = "replacement"
+                if m == "home_changed":
+                    chats[3]["title"] = "replacement"
+                if m == "other_progress":
+                    chats[-1]["lastSaid"] = "new"
+                    chats.reverse()
             if m == "wrong_id":
                 chats[0]["id"] = OTHER
             if m == "wrong_title":
@@ -96,6 +120,10 @@ class Fake:
             return info
         if args == ["agent", "list", "--worktree", WS]:
             agents = [self.row(uid) for uid in self.opened]
+            if post and m in ("other_gone", "other_pane_gone"):
+                agents = [a for a in agents if a["orcaSessionId"] != OTHER]
+            if post and m == "pane_closed":
+                next(a for a in agents if a["orcaSessionId"] == A)["closed"] = True
             if m == "repeat_list":
                 agents.append(self.row(A))
             return dict(agents=agents, truncated=m == "truncated")
@@ -106,13 +134,16 @@ class Fake:
             self.barrier.wait()
             if uid != A or m != "missing":
                 self.opened.add(uid)
-            return dict(bot="${FAKE_BOT}", chatId=OTHER if m == "chat_id" else uid,
+            return dict(bot="${FAKE_BOT}", closed=m == "open_closed" and uid == A,
+                        chatId=OTHER if m == "chat_id" else uid,
                         sessionId=OTHER if m == "session_id" else uid, focused=m == "focus",
                         title=TARGETS[uid][0])
         assert args[0] == "agent" and args[2].startswith("orca_session_id:")
         uid = args[2].split(":")[1]
         assert uid in (*TARGETS, HOME)
         data = dict(kind="chat", orcaSessionId=uid)
+        if post and uid == A and m == args[1] + "_closed":
+            data["closed"] = True
         if args[1] == "show":
             assert len(args) == 3
             data["places"] = [self.row(uid)] if uid in self.opened else []
@@ -164,6 +195,38 @@ class Offline(unittest.TestCase):
             self.assertTrue(all(label in log for label in ("預檢", "開頁", "驗證", "整體")))
             self.assertEqual(sum(cmd[1:4] == ["bot","chats","--all"] for cmd in fake.calls), 2)
         return log
+
+    def test_roster_working(self):
+        for args in ([], ["--check"]):
+            log = self.attempt(Fake("roster_working"), args)
+            self.assertIn("未確認閒置", log)
+
+    def test_roster_session(self):
+        for args in ([], ["--check"]):
+            log = self.attempt(Fake("roster_session"), args)
+            self.assertIn("本機身分不符", log)
+
+    def test_protected_pages(self):
+        for mode in ("other_gone", "other_chat_gone", "other_pane_gone", "other_moved",
+                     "other_replaced", "other_session", "other_closed", "home_changed"):
+            with self.subTest(mode=mode):
+                log = self.attempt(Fake(mode), opens=True)
+                self.assertIn("Home 或未選頁", log)
+                self.assertNotIn(OTHER, log)
+                self.assertNotIn("核驗通過", log)
+
+    def test_other_progress(self):
+        self.attempt(Fake("other_progress"), success=True, opens=True)
+
+    def test_still_closed(self):
+        for mode in ("still_closed", "pane_closed", "open_closed", "show_closed", "read_closed"):
+            with self.subTest(mode=mode):
+                log = self.attempt(Fake(mode), opens=True)
+                self.assertIn("關閉", log)
+                self.assertNotIn("核驗通過", log)
+
+    def test_closed_with_pane(self):
+        self.assertIn("關閉", self.attempt(Fake("closed_with_pane", [A])))
 
     def test_repeat(self):
         f = Fake()

@@ -118,15 +118,15 @@ def validate(stage, label, sha, live):
     env = dict(PATH=str(Path(sys.executable).parent) + ":/usr/bin:/bin",
                HOME=str(stage), ORCA_CLI_COMMAND="/usr/bin/false", PYTHONDONTWRITEBYTECODE="1")
     report = run([sys.executable, "-I", "-B", "test_offline.py"], stage, env)
-    require(re.search(r"^Ran 44 tests in ", report, re.M) and report.rstrip().endswith("OK"),
-            "未完整通過 44 項離線測試")
+    require(re.search(r"^Ran 50 tests in ", report, re.M) and report.rstrip().endswith("OK"),
+            "未完整通過 50 項離線測試")
     banner = "Tab Recall " + label
     require(run([exe, "--version"], stage, env) == banner + "\n", "預期版號不符")
     help_text = run([exe, "--help"], stage, env)
     require(help_text.startswith(banner + "　") and all(
         opt in help_text for opt in ("--version", "--help", "--check")), "使用說明驗收失敗")
     require(digest(read_file(exe)) == sha, "離線驗收後內容改變")
-    print("44 項離線測試、版號、使用說明及 SHA-256 通過")
+    print("50 項離線測試、版號、使用說明及 SHA-256 通過")
     if live:
         # Only a new publication uses the actual read-only CLI. Never run it without arguments.
         result = run([exe, "--check"], stage, None, timeout=120)

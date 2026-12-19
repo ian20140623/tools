@@ -48,7 +48,7 @@ class Releases(unittest.TestCase):
             self.assertIn(reject, result.stderr)
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("44 項", result.stdout)
+            self.assertIn("50 項", result.stdout)
 
     def candidate(self, label, mode="ok"):
         # Only synthetic executables have this __main__ branch. The offline suite
@@ -111,6 +111,34 @@ class Releases(unittest.TestCase):
         self.publish("v0.10.0")
         self.check("v0.10.0")
         self.assertEqual(self.log.read_text().count("v0.10.0"), 1)
+
+    def test_guard_removal_blocks_publication(self):
+        label = "v0.1.1"
+        before = self.log.read_bytes()
+        inode = self.link.lstat().st_ino
+        probe = self.root / "check-called"
+        # The synthetic --check would succeed if validation ever reached it.
+        candidate = self.candidate(label).replace(
+            b'if sys.argv[1:] == ["--check"]:',
+            b'if sys.argv[1:] == ["--check"]:' +
+            f"\n        open({str(probe)!r}, 'w').close()".encode())
+        self.assertIn(str(probe).encode(), candidate)
+        for guard in (b'"isWorking", ', b'obj.get("sessionId", uid) == uid and '):
+            with self.subTest(guard=guard):
+                self.assertEqual(candidate.count(guard), 1)
+                mutant = candidate.replace(guard, b"")
+                compile(mutant, NAME, "exec")
+                self.publish(label, mutant, reject="test_offline.py 失敗")
+                self.assertFalse(probe.exists())
+                self.assertEqual(self.link.lstat().st_ino, inode)
+                self.assertEqual(self.log.read_bytes(), before)
+                self.assertFalse((self.root / label).exists())
+                self.check(BASE)
+        self.publish(label, candidate)
+        self.assertTrue(probe.exists())
+        self.check(label)
+        self.call("rollback", BASE)
+        self.check(BASE)
 
     def test_failed_checks(self):
         before = self.log.read_bytes()

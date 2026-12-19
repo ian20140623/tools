@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 VERSION = "Tab Recall ${BASE}"
 BOT = "${BOT}"
@@ -127,12 +128,38 @@ def safety(obj, uid):
         require(not draft(obj), f"{label} 有草稿訊號，請手動確認")
 
 
+class Snapshot(NamedTuple):
+    bot: str
+    chats: dict
+    panes: dict
+    history: dict
+
+
+def protected(items, uid_key, key):
+    # Compare identities and positions only. Other pages may keep working or drafting.
+    fields = ("id", "botId", "chatId", "sessionId", "orcaSessionId", "kind",
+              "worktreeId", "hostId", "paneKey", "title", "home", "homeOf", "closed")
+    result = {}
+    for item in items:
+        uid = item.get(uid_key)
+        if item.get("kind") == "chat":
+            require(isinstance(uid, str) and uid, "Home 或未選頁缺少對話識別")
+        if uid in TARGETS:
+            continue
+        identity = item.get(key)
+        require(isinstance(identity, str) and identity and identity not in result,
+                "Home 或未選頁缺少唯一識別")
+        result[identity] = {field: item[field] for field in fields if field in item}
+    return result
+
+
 def roster():
     info = cli("對話清單", "bot", "chats", "--all", "--bot", BOT)
     bot = info.get("bot")
     require(isinstance(bot, str) and bot.strip() and info.get("botId", BOT) == BOT
             and not info.get("truncated"), "無法確認開發區 bot 或清單不完整")
     chats = rows(info, "chats", "開發區")
+    closed = set()
     for uid in (HOME, *TARGETS):
         matched = [c for c in chats if c.get("id") == uid]
         require(len(matched) == 1, f"{name(uid)} 的 ID 遺失或重複")
@@ -140,6 +167,8 @@ def roster():
         safety(chat, uid)
         require(type(chat.get("closed")) is bool and chat.get("home") is (uid == HOME),
                 f"{name(uid)} 的對話屬性不符")
+        if chat["closed"]:
+            closed.add(uid)
         if uid == HOME:
             owners = [c for c in chats if c.get("home") and c.get("homeOf", "owner") == "owner"
                       and c.get("closed") is False]
@@ -149,16 +178,17 @@ def roster():
                     and sum(c.get("title") == name(uid) for c in chats) == 1,
                     f"{name(uid)} 標題不符或重複")
             require(chat.get("reason") != "unverifiable", f"{name(uid)} 身分無法確認")
-    return bot
+    return bot, protected(chats, "id", "id"), closed
 
 
-def agent(uid, action):
+def agent(uid, action, closed):
     label = f"{name(uid)} {action}"
     opts = ("--limit", "100") if action == "read" else ()
     data = cli(label, "agent", action, "orca_session_id:" + uid, *opts)
     require(data.get("orcaSessionId") == uid and data.get("kind") == "chat",
             f"{label} 對話身分不符")
     safety(data, uid)
+    require(data.get("closed", closed) is closed, f"{label} 關閉狀態與清單不符")
     if action == "show":
         return rows(data, "places", label)
     require(data.get("source") == "chat" and data.get("state") == "done",
@@ -175,15 +205,17 @@ def agent(uid, action):
 
 
 def inspect(previous=None):
-    bot = roster()
+    bot, chats, closed = roster()
+    if previous is not None:
+        require(not closed, "還原後仍有目標對話關閉")
     jobs = {"list": (cli, "工作區清單", "agent", "list", "--worktree", WORKTREE)}
-    jobs.update({uid: (agent, uid, "show") for uid in (HOME, *TARGETS)})
-    jobs.update({("history", uid): (agent, uid, "read") for uid in TARGETS})
+    jobs.update({uid: (agent, uid, "show", uid in closed) for uid in (HOME, *TARGETS)})
+    jobs.update({("history", uid): (agent, uid, "read", uid in closed) for uid in TARGETS})
     result = batch(jobs)
     listing = result["list"]
     require(not listing.get("truncated"), "工作區清單不完整")
     agents = rows(listing, "agents", "工作區")
-    panes = {}
+    panes = protected(agents, "orcaSessionId", "paneKey")
     for uid in (HOME, *TARGETS):
         places = result[uid]
         listed = [a for a in agents if a.get("orcaSessionId") == uid]
@@ -191,8 +223,10 @@ def inspect(previous=None):
         if not places:
             require(previous is None and uid != HOME, f"{name(uid)} 缺少本機位置")
             continue
+        require(uid not in closed, f"{name(uid)} 已關閉但仍有位置")
         for place in (places[0], listed[0]):
             safety(place, uid)
+            require(place.get("closed", False) is False, f"{name(uid)} 位置回報關閉")
             require(place.get("orcaSessionId") == uid and place.get("kind") == "chat"
                     and place.get("worktreeId") == WORKTREE and place.get("hostId") == "local",
                     f"{name(uid)} 位置不屬於指定本機工作區")
@@ -201,13 +235,14 @@ def inspect(previous=None):
         require(isinstance(pane, str) and pane and pane == listed[0].get("paneKey")
                 and sum(a.get("paneKey") == pane for a in agents) == 1,
                 f"{name(uid)} 位置識別不符或重複")
-        panes[uid] = pane
     history = {uid: result["history", uid] for uid in TARGETS}
-    if previous:
-        require((bot, panes[HOME]) == previous[:2], "bot 或 Home 位置改變")
+    if previous is not None:
+        require(bot == previous.bot, "bot 改變")
+        require(chats == previous.chats and panes == previous.panes,
+                "Home 或未選頁的身分、位置或開啟狀態改變")
         for uid in TARGETS:
-            require(history[uid] == previous[2][uid], f"{name(uid)} 可讀歷史前後不一致")
-    return bot, panes[HOME], history
+            require(history[uid] == previous.history[uid], f"{name(uid)} 可讀歷史前後不一致")
+    return Snapshot(bot, chats, panes, history)
 
 
 def reopen(uid, bot):
@@ -217,6 +252,7 @@ def reopen(uid, bot):
             and result.get("sessionId") == uid and result.get("focused") is False
             and result.get("title", name(uid)) == name(uid), f"{label} 回傳身分或焦點不符")
     safety(result, uid)
+    require(result.get("closed", False) is False, f"{label} 回報關閉")
 
 
 def main(args):
@@ -250,7 +286,7 @@ def main(args):
             phase, since, opening = "開頁", time.monotonic(), True
             errors = []
             try:
-                batch({uid: (reopen, uid, previous[0]) for uid in TARGETS})
+                batch({uid: (reopen, uid, previous.bot) for uid in TARGETS})
             except Stop as error:
                 errors.append(str(error))
             times[phase] = f"{time.monotonic() - since:.3f} 秒"
@@ -261,7 +297,7 @@ def main(args):
                 errors.append(str(error))
             if errors:
                 raise Stop("／".join(errors))
-            print("CLI 核驗通過，三頁各有一個本機位置，開頁均回報未聚焦，可讀歷史與 Home 位置一致。")
+            print("CLI 核驗通過，三頁各有一個本機位置，開頁均回報未聚焦，可讀歷史一致，Home 與未選頁身分及位置不變。")
             return 0
     except (Exception, KeyboardInterrupt) as error:
         detail = str(error) if isinstance(error, Stop) else "程序中斷或資料格式異常"

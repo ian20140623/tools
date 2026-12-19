@@ -283,3 +283,7 @@ espanso 工具過去只在 Windows（NB/DESKTOP）跑，Mac 沒無蝦米接 liu.
 ### 21:06 [Mac mini] 收錄 Tab Recall v0.1.0
 
 - 將固定三頁還原工具集中在 [tab-recall/](tab-recall/) 維護。為保護對話識別資料，公開範本搭配假資料測試，原裝置可用私人設定重建並逐檔核對既有交付。保留原安裝與版本紀錄。
+
+### 21:38 [Mac mini] 修正 Tab Recall 還原核驗與發布前測試
+
+- [Tab Recall](tab-recall/) 補驗 Home、未選頁與目標開啟狀態，避免漏報位置與身分異常。離線驗收新增兩個刪除安全檢查的錯版案例。修正尚未發布，現用版本不變。
