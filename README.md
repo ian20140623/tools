@@ -24,4 +24,5 @@
 | [cc/](cc/) | `cco` — 手機一鍵在指定 repo 開 tmux session + 自動 open-session，attach 即遠端遙控 |
 | [tmuxsync/](tmuxsync/) | 跨機共用 tmux 設定範本（prefix 改 `C-a`），手動抄寫同步 |
 | [ocr-clip/](ocr-clip/) | 截圖 OCR 換剪貼簿（Swift + Vision），終端指令長字串自動拆螢幕折行 |
+| [tab-recall/](tab-recall/) | 用 Orca CLI 還原固定三頁（macOS，提供離線測試） |
 ^ck-507d2c-2 ^ck-2f59d3-2

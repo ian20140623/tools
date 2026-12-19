@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""${DISPLAY_HOST} 私人版 Tab Recall。只管理本檔所在目錄，不修改 PATH。"""
+import argparse
+import ast
+import datetime
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+CURRENT = ROOT / "current"
+LOG = ROOT / "CHANGELOG.md"
+NAME = "tab-recall"
+BASE = "${BASE}"
+BASE_SHA = "${BASE_SHA}"
+TEST_SHA = "${TEST_SHA}"
+HEADER = """# Tab Recall 版本紀錄
+
+僅列已驗收版本。啟用位置以 `current` 為準，回退保留所有版本與紀錄。
+
+| 驗收日期 | 版本 | SHA-256 | 變更 |
+| --- | --- | --- | --- |
+"""
+FIRST = "開發區固定三頁、唯讀預檢、平行開頁及核驗。沿用 Home 已通過的實機預檢，新增固定入口、發布與回退工具。"
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def version(label):
+    require(re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", label),
+            "版號須為 v主版.次版.修訂版")
+    return tuple(map(int, label[1:].split(".")))
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_file(path):
+    require(not path.is_symlink() and path.is_file(), f"需要一般檔案 {path}")
+    return path.read_bytes()
+
+
+def program(label):
+    version(label)
+    folder = ROOT / label
+    require(folder.is_dir() and not folder.is_symlink(), f"版本目錄不符 {label}")
+    exe = folder / NAME
+    require(os.access(exe, os.X_OK), f"無法執行 {exe}")
+    return exe
+
+
+def registry():
+    if not os.path.lexists(LOG):
+        return "", {}
+    raw = read_file(LOG).decode()
+    require(raw.startswith(HEADER) and raw.endswith("\n"), "版本紀錄格式不符")
+    hashes = {}
+    for row in raw[len(HEADER):].splitlines():
+        fields = row.split(" | ")
+        require(len(fields) == 4 and row.startswith("| ") and row.endswith(" |"), "版本紀錄欄位不符")
+        _, label, sha, _ = fields
+        version(label)
+        require(label not in hashes and re.fullmatch("[a-f0-9]{64}", sha), "重複版號或雜湊不符")
+        hashes[label] = sha
+    require(hashes.get(BASE) == BASE_SHA, "首版紀錄不符")
+    return raw, hashes
+
+
+def active(hashes):
+    if not os.path.lexists(CURRENT):
+        return None
+    require(CURRENT.is_symlink(), "current 已被占用")
+    label = os.readlink(CURRENT)
+    require(label in hashes, "current 沒有驗收紀錄")
+    require(digest(read_file(program(label))) == hashes[label], "現行版本雜湊不符")
+    return label
+
+
+def run(args, cwd, env, timeout=60):
+    proc = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          timeout=timeout, encoding="utf-8")
+    require(proc.returncode == 0, f"{args[-1]} 失敗，退出碼 {proc.returncode}")
+    return proc.stdout
+
+
+def scope(data):
+    # test_offline.py derives these from the program, so pin them independently.
+    names = {"BOT", "WORKTREE", "HOME", "TARGETS"}
+    values = {}
+    for stmt in ast.parse(data).body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            key = getattr(stmt.targets[0], "id", None)
+            if key in names:
+                require(key not in values, "重複的開發區設定")
+                values[key] = ast.literal_eval(stmt.value)
+    require(values.keys() == names, "無法核對開發區設定")
+    return values
+
+
+def validate(stage, label, sha, live):
+    exe = stage / NAME
+    seed = read_file(program(BASE))
+    require(digest(seed) == BASE_SHA, "首版程式已變更")
+    require(scope(read_file(exe)) == scope(seed), "開發區設定與首版不符")
+    tests = read_file(ROOT / "test_offline.py")
+    require(digest(tests) == TEST_SHA, "離線測試檔雜湊不符")
+    (stage / "test_offline.py").write_bytes(tests)
+    env = dict(PATH=str(Path(sys.executable).parent) + ":/usr/bin:/bin",
+               HOME=str(stage), ORCA_CLI_COMMAND="/usr/bin/false", PYTHONDONTWRITEBYTECODE="1")
+    report = run([sys.executable, "-I", "-B", "test_offline.py"], stage, env)
+    require(re.search(r"^Ran 44 tests in ", report, re.M) and report.rstrip().endswith("OK"),
+            "未完整通過 44 項離線測試")
+    banner = "Tab Recall " + label
+    require(run([exe, "--version"], stage, env) == banner + "\n", "預期版號不符")
+    help_text = run([exe, "--help"], stage, env)
+    require(help_text.startswith(banner + "　") and all(
+        opt in help_text for opt in ("--version", "--help", "--check")), "使用說明驗收失敗")
+    require(digest(read_file(exe)) == sha, "離線驗收後內容改變")
+    print("44 項離線測試、版號、使用說明及 SHA-256 通過")
+    if live:
+        # Only a new publication uses the actual read-only CLI. Never run it without arguments.
+        result = run([exe, "--check"], stage, None, timeout=120)
+        require("預檢通過" in result and "唯讀檢查完成，未發出開頁要求。" in result,
+                "未確認唯讀驗收通過")
+        require(digest(read_file(exe)) == sha, "預檢後內容改變")
+        print("候選版 ${DISPLAY_HOST} 唯讀驗收通過")
+
+
+def switch(stage, old, label, previous, entry, sha, create):
+    # All writes precede the single commit point. Keep the previous log for undo.
+    link = stage / "next"
+    if old is not None:
+        link.symlink_to(label)
+    folder = ROOT / label
+    backup = stage / "previous.md"
+    if entry:
+        (stage / "new.md").write_text((previous or HEADER) + entry, encoding="utf-8")
+        if previous:
+            backup.write_text(previous, encoding="utf-8")
+    added = logged = False
+    try:
+        if create:
+            folder.mkdir(mode=0o700)
+            added = True
+            os.rename(stage / NAME, folder / NAME)
+        require(digest(read_file(program(label))) == sha, "切版前目標內容改變")
+        raw, hashes = registry()
+        require(raw == previous and active(hashes) == old, "切版前紀錄或 current 已變更")
+        if entry:
+            os.replace(stage / "new.md", LOG)
+            logged = True
+        if old is None:
+            os.symlink(label, CURRENT)  # First install must never replace an occupied path.
+        else:
+            with program(old).open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.replace(link, CURRENT)
+    except BaseException:
+        if CURRENT.is_symlink() and os.readlink(CURRENT) == label:
+            raise
+        if logged:
+            if previous:
+                os.replace(backup, LOG)
+            else:
+                LOG.unlink()
+        if added:
+            os.rename(folder, stage / "version")
+        raise
+
+
+def manage(args):
+    raw, hashes = registry()
+    old = active(hashes)
+    command = args.command
+    if command == "init":
+        require(old == BASE or (old is None and set(hashes) <= {BASE}), "不能以初始化降版")
+        label, sha, note = BASE, BASE_SHA, FIRST
+        data = read_file(program(BASE))
+    else:
+        require(old is not None, "缺少 current，請先完成首版初始化")
+        if command == "publish":
+            label, sha, note = args.version, args.sha256, args.note.strip()
+            require(version(label) >= version(old), "降版請使用 rollback")
+            require(re.fullmatch("[a-f0-9]{64}", sha), "需提供完整小寫 SHA-256")
+            require(note and note.isprintable() and "|" not in note, "變更摘要限單行且不可含 |")
+            data = read_file(args.file)
+        else:
+            label = old if command == "verify" else args.version
+            require(label in hashes, "目標沒有驗收紀錄")
+            if command == "rollback":
+                require(version(label) < version(old), "只能回退至嚴格較舊的版本")
+            sha = hashes[label]
+            data = read_file(program(label))
+    require(digest(data) == sha, "候選程式 SHA-256 不符")
+    new = label not in hashes
+    create = new and command == "publish"
+    if create:
+        require(not os.path.lexists(ROOT / label), "未登錄的同名目錄，停止發布")
+    elif not new:
+        require(sha == hashes[label] and read_file(program(label)) == data, "同版內容不同或封存已改變")
+    entry = ""
+    if new:
+        entry = f"| {datetime.date.today()} | {label} | {sha} | {note} |\n"
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix=".stage-") as tmp:
+        stage = Path(tmp)
+        candidate = stage / NAME
+        candidate.write_bytes(data)
+        candidate.chmod(0o700)
+        validate(stage, label, sha, command == "publish" and label != old)
+        if old != label:
+            switch(stage, old, label, raw, entry, sha, create)
+    print(f"current → {label}  SHA-256 {sha}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("init", help="只初始化已驗收的 ${BASE}")
+    commands.add_parser("verify", help="離線重驗 current")
+    publish = commands.add_parser("publish", help="驗收候選程式並切版", allow_abbrev=False)
+    publish.add_argument("version")
+    publish.add_argument("file", type=Path)
+    publish.add_argument("--sha256", required=True)
+    publish.add_argument("--note", required=True)
+    rollback = commands.add_parser("rollback", help="重驗並切回已登錄舊版")
+    rollback.add_argument("version")
+    args = parser.parse_args()
+    os.umask(0o077)
+    require(run(["/usr/sbin/scutil", "--get", "LocalHostName"], ROOT, None, 5).strip() == "${HOST}",
+            "只可在 ${DISPLAY_HOST} 本機操作")
+    fd = os.open(ROOT, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        manage(args)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, SyntaxError, OSError, subprocess.TimeoutExpired) as error:
+        sys.exit(f"停止：{error}")

@@ -277,3 +277,9 @@ espanso 工具過去只在 Windows（NB/DESKTOP）跑，Mac 沒無蝦米接 liu.
 - **重跑原因**：跨機部署後的 File Provider 修正超出原 EES 範圍，因此針對 final working tree 重新走 Eagle Eye＋Spock，不能沿用舊綠燈。
 - **收斂設計**：validation 預設 strict；dev01 才明確宣告 `file-provider-degraded`。未驗證 fingerprint 記為 `degraded_pending` 並持續重試，不會被當成終態。installer 增加 validation TOCTOU、首次 job exit gate 與具依賴順序的 best-effort rollback。
 - **結果**：Eagle Eye 40/40 `ALL_TESTS_PASSED`；Spock 原 3 MUST＋1 SHOULD 全關閉，最終 `CLEAR 🖖`。測試全在 `/tmp`，未操作 GUI 或 live config。
+
+## 2026-12-19（六）
+
+### 21:06 [Mac mini] 收錄 Tab Recall v0.1.0
+
+- 將固定三頁還原工具集中在 [tab-recall/](tab-recall/) 維護。為保護對話識別資料，公開範本搭配假資料測試，原裝置可用私人設定重建並逐檔核對既有交付。保留原安裝與版本紀錄。

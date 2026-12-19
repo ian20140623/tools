@@ -36,6 +36,7 @@
   - 痛點：tmux 預設 prefix `C-b` 不順手，想全機統一 `C-a`
   - 設計：repo `tmuxsync/tmux.shared.conf` 當抄寫範本，各機手動貼進 `~/.tmux.conf` + reload；不做自動部署（Sir 拍「簡單就好」）
   - 已套用：Mac mini ✅、Air ✅；NB 退役不納入
+- [x] H. tab-recall — 收錄 v0.1.0 原始碼範本與離線測試，私人設定和已驗收程式保留在本機
 
 ## Incubator
 
@@ -46,4 +47,4 @@
 
 ## 現況
 
-A、B、E、F、G 完成。Espanso 的 Mac 共用字串 canonical 已移到 Dropbox，Air 已部署；其他 Mac 只差各跑一次 installer。C 建置中（腳本完成，待實測；NB 退役中可能重新定位）。D 開案中（Mac mini 本機小工具，跟其他專案無連動）。tools 基礎建設（README 規則、CLAUDE.md 流程、ROADMAP）已建立。liu.box 已備份進 repo。 ^ck-3c8342-5
+A、B、E、F、G、H 完成。Espanso 的 Mac 共用字串 canonical 已移到 Dropbox，Air 已部署；其他 Mac 只差各跑一次 installer。C 建置中（腳本完成，待實測；NB 退役中可能重新定位）。D 開案中（Mac mini 本機小工具，跟其他專案無連動）。tools 基礎建設（README 規則、CLAUDE.md 流程、ROADMAP）已建立。liu.box 已備份進 repo。 ^ck-3c8342-5

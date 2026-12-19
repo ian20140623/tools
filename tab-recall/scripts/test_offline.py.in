@@ -1,0 +1,228 @@
+import contextlib
+import fcntl
+import io
+import json
+import os
+import pathlib
+import runpy
+import subprocess
+import threading
+import unittest
+from unittest.mock import patch
+
+PATH = pathlib.Path(__file__).with_name("tab-recall")
+app = runpy.run_path(str(PATH))
+HOME, TARGETS, BOT, WS = [app[k] for k in ("HOME", "TARGETS", "BOT", "WORKTREE")]
+A, B, C = TARGETS
+OTHER = "00000000-0000-0000-0000-000000000000"
+SECRET = "PRIVATE_HISTORY_TEST"
+CLI = "/fake cli/orca"
+
+
+class Fake:
+    def __init__(self, mode="", opened=()):
+        self.mode = mode
+        self.opened = {HOME, OTHER, *opened}
+        self.calls, self.opens, self.invalid = [], [], []
+        self.barrier = threading.Barrier(3, timeout=2)
+
+    def __call__(self, command, **opts):
+        self.calls.append(command)
+        try:
+            assert opts["timeout"] > 0 and opts["stderr"] == subprocess.DEVNULL
+            assert opts["stdin"] == subprocess.DEVNULL
+            if command == ["/usr/sbin/scutil", "--get", "LocalHostName"]:
+                host = b"another" if self.mode == "machine" else b"${HOST}\n"
+                return subprocess.CompletedProcess(command, 0, host)
+            assert command[0] == os.environ.get("ORCA_CLI_COMMAND", "orca")
+            assert command[-3:] == ["--environment", "local", "--json"]
+            args = command[1:-3]
+            result = self.reply(args)
+        except (AssertionError, threading.BrokenBarrierError, KeyError, IndexError):
+            self.invalid.append(command)
+            raise
+        if self.mode == "invalid":
+            return subprocess.CompletedProcess(command, 0, SECRET.encode())
+        if args[:3] == ["bot", "chats", "open"] and args[3] == A:
+            if self.mode == "timeout":
+                raise subprocess.TimeoutExpired(command, 15, output=SECRET)
+            if self.mode == "failed":
+                return subprocess.CompletedProcess(command, 7, SECRET.encode())
+            if self.mode == "bad_ok":
+                return subprocess.CompletedProcess(command, 0, b'{"ok":false,"result":{}}')
+        body = json.dumps(dict(ok=True, result=result)).encode()
+        return subprocess.CompletedProcess(command, 0, body)
+
+    def row(self, uid):
+        data = dict(kind="chat", orcaSessionId=uid, worktreeId=WS, state="done",
+                    hostId="local", paneKey="pane-" + uid, lastAssistantMessage=SECRET)
+        if uid == OTHER:
+            data.update(state="working", hasDraft=True)
+            if self.mode == "pane_alias":
+                data.update(paneKey="pane-" + HOME)
+        if uid == A:
+            if self.mode == "busy":
+                data.update(state="working")
+            if self.mode == "wrong_workspace":
+                data.update(worktreeId="folder:BAD")
+            if self.mode == "remote":
+                data.update(hostId="ssh:other")
+            if self.mode == "duplicate_pane":
+                data.update(paneKey="pane-" + HOME)
+        if uid == HOME and self.mode == "move_home" and self.opens:
+            data.update(paneKey="new")
+        return data
+
+    def reply(self, args):
+        m, post = self.mode, bool(self.opens)
+        if args == ["bot", "chats", "--all", "--bot", BOT]:
+            chats = [dict(id=uid, title=TARGETS.get(uid, ("",))[0], closed=False,
+                          home=uid == HOME, lastSaid=SECRET) for uid in (A, B, C, HOME, OTHER)]
+            if m == "wrong_id":
+                chats[0]["id"] = OTHER
+            if m == "wrong_title":
+                chats[0]["title"] = SECRET
+            if m == "draft":
+                chats[0]["draftText"] = SECRET
+            if m == "duplicate":
+                chats.append(chats[0])
+            if m == "wrong_home":
+                chats[3]["home"] = False
+            if m == "closed":
+                chats[1]["closed"] = not post
+            info = dict(bot="${FAKE_BOT}", chats=chats)
+            if m == "wrong_bot":
+                info["botId"] = OTHER
+            return info
+        if args == ["agent", "list", "--worktree", WS]:
+            agents = [self.row(uid) for uid in self.opened]
+            if m == "repeat_list":
+                agents.append(self.row(A))
+            return dict(agents=agents, truncated=m == "truncated")
+        if args[:3] == ["bot", "chats", "open"]:
+            uid = args[3]
+            assert uid in TARGETS and args[4:] == ["--bot", BOT]
+            self.opens.append(uid)
+            self.barrier.wait()
+            if uid != A or m != "missing":
+                self.opened.add(uid)
+            return dict(bot="${FAKE_BOT}", chatId=OTHER if m == "chat_id" else uid,
+                        sessionId=OTHER if m == "session_id" else uid, focused=m == "focus",
+                        title=TARGETS[uid][0])
+        assert args[0] == "agent" and args[2].startswith("orca_session_id:")
+        uid = args[2].split(":")[1]
+        assert uid in (*TARGETS, HOME)
+        data = dict(kind="chat", orcaSessionId=uid)
+        if args[1] == "show":
+            assert len(args) == 3
+            data["places"] = [self.row(uid)] if uid in self.opened else []
+            if m == "wrong_show" and uid == B:
+                data["orcaSessionId"] = OTHER
+            if m == "duplicate_after" and post and uid == B:
+                data["places"].append(self.row(B))
+            return data
+        assert args[1] == "read" and args[3:] == ["--limit", "100"] and uid in TARGETS
+        token = TARGETS[uid][1]
+        if uid == A and (m == "token" or (m == "lost" and post)):
+            token += "0"
+        data.update(source="chat", state="done", entries=[
+            dict(kind="message", role="assistant", text="測試 " + token),
+            dict(kind="message", role="user", text=SECRET),
+            dict(kind="message", role="assistant", text=SECRET + ("!" if post and m == "changed" else ""))])
+        if uid == C:
+            if m == "working":
+                data["state"] = "working"
+            if m == "no_state":
+                data.pop("state")
+            if m == "wrong_read":
+                data.update(orcaSessionId=OTHER)
+            if m == "pending":
+                data["entries"][-1]["pending"] = True
+            if m == "read_draft":
+                data["hasDraft"] = True
+            if m == "draft_entry":
+                data["entries"].append(dict(kind="draft", text=SECRET))
+        return data
+
+
+class Offline(unittest.TestCase):
+    def attempt(self, fake, args=(), env=None, success=False, opens=False):
+        out = io.StringIO()
+        with patch.dict(os.environ, {"ORCA_CLI_COMMAND": CLI} if env is None else env, clear=True), \
+             patch.object(subprocess, "run", fake), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = app["main"](list(args))
+        log = out.getvalue()
+        self.assertFalse(fake.invalid, fake.invalid)
+        self.assertEqual(code == 0, success, log)
+        if not success:
+            self.assertIn("錯誤", log)
+        self.assertNotIn(SECRET, log)
+        for _, token in TARGETS.values():
+            self.assertNotIn(token, log)
+        self.assertCountEqual(fake.opens, list(TARGETS) if opens else [])
+        if opens:
+            self.assertTrue(all(label in log for label in ("預檢", "開頁", "驗證", "整體")))
+            self.assertEqual(sum(cmd[1:4] == ["bot","chats","--all"] for cmd in fake.calls), 2)
+        return log
+
+    def test_repeat(self):
+        f = Fake()
+        for _ in range(2):
+            self.attempt(f, success=True, opens=True)
+            f.opens.clear()
+            f.calls.clear()
+
+    def test_readonly(self):
+        f = Fake(opened=[B])
+        self.attempt(f, ["--check"], success=True)
+        self.assertEqual(len(f.calls), 10)
+
+    def test_no_routing(self):
+        for env in ("ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE", "ORCA_REMOTE_PAIRING"):
+            with self.subTest(env=env):
+                f = Fake()
+                self.attempt(f, env={env: SECRET})
+                self.assertFalse(f.calls)
+
+    def test_local_and_path(self):
+        self.attempt(Fake(), env={"ORCA_ENVIRONMENT":"local","ORCA_PAIRING_CODE":"",
+                                  "ORCA_REMOTE_PAIRING":""}, success=True, opens=True)
+
+    def test_bad_cli(self):
+        f = Fake()
+        self.attempt(f, ["--focus"])
+        self.assertFalse(f.calls)
+
+    def test_concurrent(self):
+        with PATH.open('rb') as fp:
+            fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            f = Fake()
+            self.attempt(f)
+            self.assertFalse(f.calls)
+
+
+def case(mode, success=False, opens=False, opened=()):
+    def test(self):
+        log = self.attempt(Fake(mode, opened), success=success, opens=opens)
+        if mode == "timeout":
+            self.assertIn("逾時", log)
+        if mode == "failed":
+            self.assertIn("退出碼 7", log)
+    setattr(Offline, "test_" + mode, test)
+
+
+for mode in ["machine", "invalid", "wrong_id", "wrong_title", "wrong_show", "wrong_read",
+             "pane_alias", "draft_entry",
+             "wrong_bot", "wrong_home", "draft", "read_draft", "duplicate", "token",
+             "no_state", "working", "pending", "truncated"]:
+    case(mode)
+for mode in ["busy", "wrong_workspace", "remote", "repeat_list", "duplicate_pane"]:
+    case(mode, opened=[A])
+for mode in ["move_home", "timeout", "failed", "bad_ok", "missing", "duplicate_after",
+             "chat_id", "session_id", "focus", "lost", "changed"]:
+    case(mode, opens=True)
+for mode, opened in [("empty", []), ("closed", []), ("partial", [A]), ("all", [A,B,C])]:
+    case(mode, True, True, opened)
+
+if __name__ == "__main__":
+    unittest.main()

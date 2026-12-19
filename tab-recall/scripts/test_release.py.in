@@ -1,0 +1,191 @@
+"""Only temporary copies receive synthetic versions. No real Orca CLI calls."""
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SOURCE = Path(__file__).resolve().parent
+BASE = "${BASE}"
+NAME = "tab-recall"
+BASE_SHA = "${BASE_SHA}"
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class Releases(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="tab-recall-test-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.link = self.root / "current"
+        self.log = self.root / "CHANGELOG.md"
+        self.tool = self.root / "release.py"
+        self.seed = (SOURCE / BASE / NAME).read_bytes()
+        self.assertEqual(sha(self.seed), BASE_SHA)
+        for file in ("release.py", "test_offline.py"):
+            shutil.copyfile(SOURCE / file, self.root / file)
+        (self.root / BASE).mkdir()
+        shutil.copy(SOURCE / BASE / NAME, self.root / BASE / NAME)
+        self.env = dict(HOME=tmp.name, PATH=str(Path(sys.executable).parent) + ":/usr/bin:/bin",
+                        ORCA_CLI_COMMAND="/usr/bin/false")
+        self.call("init")
+        self.check(BASE)
+
+    def call(self, *args, reject=None):
+        result = subprocess.run([sys.executable, "-I", "-B", self.tool, *args], cwd=self.root,
+                                env=self.env, capture_output=True, text=True, timeout=30)
+        if reject:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(reject, result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("44 項", result.stdout)
+
+    def candidate(self, label, mode="ok"):
+        # Only synthetic executables have this __main__ branch. The offline suite
+        # still runs the real main() with its subprocess mock.
+        text = self.seed.decode().replace(BASE, label)
+        body = """
+    if sys.argv[1:] == ["--check"]:
+        print("預檢通過，唯讀檢查完成，未發出開頁要求。")
+        sys.exit(0)
+    if sys.argv[1:] not in (["--help"], ["--version"]):
+        sys.exit(97)
+"""
+        if mode == "check":
+            body = body.replace("sys.exit(0)", "sys.exit(1)")
+        if mode == "missing":
+            body = body.replace("預檢通過", "測試")
+        if mode == "broken":
+            text = text.replace("def main(args):", "def main(args):\n    if not args: return 0")
+        if mode == "help":
+            text = text.replace("tab-recall --check", "tab-recall --bad")
+        data = text.replace('if __name__ == "__main__":', 'if __name__ == "__main__":' + body)
+        self.assertIn("sys.exit(97)", data)
+        return data.encode()
+
+    def publish(self, label, data=None, expected=None, reject=None, note="離線測試"):
+        if data is None:
+            data = self.candidate(label)
+        file = self.root / "test candidate"
+        file.write_bytes(data)
+        self.call("publish", label, file, "--sha256", expected or sha(data), "--note", note,
+                  reject=reject)
+
+    def check(self, label):
+        self.assertEqual(os.readlink(self.link), label)
+        self.assertIn(sha((self.link / NAME).read_bytes()), self.log.read_text())
+        self.assertEqual((self.root / BASE / NAME).read_bytes(), self.seed)
+        self.assertFalse(list(self.root.glob(".stage-*")))
+
+    def test_publication_and_retry(self):
+        self.call("init")
+        self.publish("v0.2.0")
+        self.check("v0.2.0")
+        log = self.log.read_bytes()
+        inode = self.link.lstat().st_ino
+        self.publish("v0.2.0")
+        self.call("verify")
+        self.assertEqual(self.log.read_bytes(), log)
+        self.assertEqual(self.link.lstat().st_ino, inode)
+        self.publish("v0.10.0")
+        self.call("init", reject="初始化降版")
+        self.publish("v0.2.0", reject="降版")
+        self.check("v0.10.0")
+        self.call("rollback", "v0.2.0")
+        self.call("rollback", "v0.10.0", reject="嚴格較舊")
+        self.call("rollback", "v0.2.0", reject="嚴格較舊")
+        self.check("v0.2.0")
+        self.call("rollback", BASE)
+        self.check(BASE)
+        self.publish("v0.2.0", self.candidate("v0.2.0") + b"\n", reject="同版內容不同")
+        self.publish("v0.10.0")
+        self.check("v0.10.0")
+        self.assertEqual(self.log.read_text().count("v0.10.0"), 1)
+
+    def test_failed_checks(self):
+        before = self.log.read_bytes()
+        label = "v0.1.1"
+        self.publish(label, self.candidate(label).replace(b'BOT = "', b'BOT = "elsewhere-'),
+                     reject="開發區設定")
+        self.publish(label, expected="0"*64, reject="SHA-256")
+        self.publish(label, self.candidate("v0.1.2"), reject="版號不符")
+        self.publish(label, note="測試\n第二行", reject="單行")
+        self.publish("../v0.1.1", reject="版號須為")
+        for mode, message in (("broken", "test_offline.py 失敗"), ("check", "--check 失敗"),
+                              ("missing", "唯讀驗收"), ("help", "使用說明")):
+            with self.subTest(mode=mode):
+                self.publish(label, self.candidate(label, mode), reject=message)
+                self.check(BASE)
+                self.assertEqual(before, self.log.read_bytes())
+                self.assertFalse((self.root / label).exists())
+        (self.root / "test_offline.py").write_text("pass")
+        self.publish(label, reject="測試檔雜湊")
+        self.check(BASE)
+
+    def test_rollback_integrity_and_conflicts(self):
+        self.publish("v0.2.0")
+        self.publish("v0.3.0")
+        unknown = self.root / "v0.2.1"
+        unknown.mkdir()
+        (unknown / NAME).write_bytes(self.candidate(unknown.name))
+        self.call("rollback", unknown.name, reject="沒有驗收")
+        (self.root / "v0.2.0" / NAME).write_bytes(self.candidate("v0.2.0") + b"\n")
+        self.call("rollback", "v0.2.0", reject="SHA-256")
+        (self.root / "v0.4.0").symlink_to(unknown)
+        self.publish("v0.4.0", reject="未登錄")
+        self.check("v0.3.0")
+        self.link.unlink()
+        self.link.write_text("occupied")
+        self.call("verify", reject="占用")
+        self.assertEqual(self.link.read_text(), "occupied")
+
+    def test_switch_error_and_retry(self):
+        label = "v0.1.1"
+        before = self.log.read_bytes()
+        candidate = self.root / "input"
+        candidate.write_bytes(self.candidate(label))
+        argv = [str(self.tool), "publish", label, str(candidate), "--sha256",
+                sha(candidate.read_bytes()), "--note", "切換失敗"]
+        replace = os.replace
+
+        def fail_link(src, dst):
+            if dst == self.link:
+                raise OSError("simulated failure")
+            return replace(src, dst)
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(sys, "argv", argv), \
+                patch.object(os, "replace", fail_link), self.assertRaisesRegex(SystemExit, "simulated"):
+            with patch("builtins.print"):
+                runpy.run_path(str(self.tool), run_name="__main__")
+        self.check(BASE)
+        self.assertEqual(before, self.log.read_bytes())
+        self.assertFalse((self.root / label).exists())
+        self.publish(label)
+        self.check(label)
+
+    def test_lock(self):
+        fd = os.open(self.root, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.call("verify", reject="Errno")
+        finally:
+            os.close(fd)
+        with (self.link / NAME).open("rb") as fp:
+            fcntl.flock(fp, fcntl.LOCK_EX)
+            self.publish("v0.2.0", reject="Errno")
+        self.assertNotIn("v0.2.0", self.log.read_text())
+        self.check(BASE)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

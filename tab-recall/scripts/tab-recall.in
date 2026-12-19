@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Tab Recall — ${DISPLAY_HOST} ${AREA} 開發區專用。"""
+import concurrent.futures
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+VERSION = "Tab Recall ${BASE}"
+BOT = "${BOT}"
+WORKTREE = "${WORKTREE}"
+HOME = "${HOME}"
+TARGETS = {
+    "${CHAT1}": ("${TITLE1}", "${MARKER1}"),
+    "${CHAT2}": ("${TITLE2}", "${MARKER2}"),
+    "${CHAT3}": ("${TITLE3}", "${MARKER3}"),
+}
+HELP = f"""{VERSION}　僅限 ${DISPLAY_HOST} 本機的 ${AREA} 開發區
+
+用法
+  tab-recall             平行還原${TITLE1}、${TITLE2}、${TITLE3}
+  tab-recall --check     唯讀預檢，允許目標目前沒有位置
+  tab-recall --version   顯示版本
+  tab-recall --help      顯示說明
+
+請先在 Orca 手動確認沒有未送出的草稿，保留 Home，等三頁工作完成。
+若要關頁請自行操作。執行時請勿同時編輯或切換工作區。
+本工具僅以本機 Orca CLI 還原原對話。不關頁、不要求焦點、不送訊息。
+即使已有位置也會重新要求開啟。CLI 無法確認畫面、實際焦點或未回報的草稿。
+核驗最近最多 100 筆可讀歷史。失敗會以非零狀態結束，不會回滾已開的頁面。
+需 macOS、Python 3.9 以上及 ORCA_CLI_COMMAND 或 PATH 內的 orca。
+
+版本紀錄
+  ${BASE}　首版，固定三頁、唯讀預檢、平行開頁及還原後核驗。"""
+
+
+class Stop(Exception):
+    """只傳遞可公開的固定診斷文字。"""
+
+
+def require(condition, message):
+    if not condition:
+        raise Stop(message)
+
+
+def run(command, label, timeout):
+    try:
+        proc = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        raise Stop(f"{label} 逾時（{timeout} 秒）") from None
+    except OSError:
+        raise Stop(f"{label} 無法執行，請檢查路徑及執行權限") from None
+    require(proc.returncode == 0, f"{label} 失敗（退出碼 {proc.returncode}）")
+    return proc.stdout
+
+
+def device():
+    require(os.environ.get("ORCA_ENVIRONMENT", "") in ("", "local")
+            and not os.environ.get("ORCA_PAIRING_CODE")
+            and not os.environ.get("ORCA_REMOTE_PAIRING"), "偵測到遠端路由設定，已停止")
+    host = run(["/usr/sbin/scutil", "--get", "LocalHostName"], "查詢機名", 5)
+    require(host.strip() == b"${HOST}", "機名不符，僅限 ${DISPLAY_HOST}")
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "CLI 回傳重複 JSON 欄位")
+    return result
+
+
+def cli(label, *args):
+    exe = os.environ.get("ORCA_CLI_COMMAND") or "orca"
+    raw = run([exe, *args, "--environment", "local", "--json"], label, 15)
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_object)
+    except ValueError:
+        raise Stop(f"{label} 未回傳有效 JSON") from None
+    require(isinstance(data, dict) and data.get("ok") is True
+            and isinstance(data.get("result"), dict), f"{label} 回應未確認成功")
+    return data["result"]
+
+
+def batch(jobs):
+    # 即使其中一項失敗，也要等所有已送出的命令結束並列出錯誤。
+    errors, results = [], {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        futures = {key: pool.submit(func, *args) for key, (func, *args) in jobs.items()}
+        for key, future in futures.items():
+            try:
+                results[key] = future.result()
+            except Stop as error:
+                errors.append(str(error))
+    if errors:
+        raise Stop("／".join(errors))
+    return results
+
+
+def name(uid):
+    return "Home" if uid == HOME else TARGETS[uid][0]
+
+
+def rows(obj, field, label):
+    items = obj.get(field)
+    require(isinstance(items, list) and all(isinstance(x, dict) for x in items),
+            f"{label} 缺少有效的 {field} 清單")
+    return items
+
+
+def draft(obj):
+    return any(value for key, value in obj.items() if "draft" in key.lower())
+
+
+def safety(obj, uid):
+    label = name(uid)
+    require(obj.get("botId", BOT) == BOT and obj.get("worktreeId", WORKTREE) == WORKTREE
+            and obj.get("hostId", "local") == "local" and obj.get("chatId", uid) == uid
+            and obj.get("sessionId", uid) == uid and obj.get("orcaSessionId", uid) == uid,
+            f"{label} 的本機身分不符")
+    if uid != HOME:
+        require(obj.get("state", "done") == "done" and not any(
+            obj.get(k) for k in ("busy", "working", "isWorking", "isBusy", "pending")),
+            f"{label} 未確認閒置")
+        require(not draft(obj), f"{label} 有草稿訊號，請手動確認")
+
+
+def roster():
+    info = cli("對話清單", "bot", "chats", "--all", "--bot", BOT)
+    bot = info.get("bot")
+    require(isinstance(bot, str) and bot.strip() and info.get("botId", BOT) == BOT
+            and not info.get("truncated"), "無法確認開發區 bot 或清單不完整")
+    chats = rows(info, "chats", "開發區")
+    for uid in (HOME, *TARGETS):
+        matched = [c for c in chats if c.get("id") == uid]
+        require(len(matched) == 1, f"{name(uid)} 的 ID 遺失或重複")
+        chat = matched[0]
+        safety(chat, uid)
+        require(type(chat.get("closed")) is bool and chat.get("home") is (uid == HOME),
+                f"{name(uid)} 的對話屬性不符")
+        if uid == HOME:
+            owners = [c for c in chats if c.get("home") and c.get("homeOf", "owner") == "owner"
+                      and c.get("closed") is False]
+            require(owners == [chat], "無法確認唯一的現任 Home")
+        else:
+            require(chat.get("title") == name(uid)
+                    and sum(c.get("title") == name(uid) for c in chats) == 1,
+                    f"{name(uid)} 標題不符或重複")
+            require(chat.get("reason") != "unverifiable", f"{name(uid)} 身分無法確認")
+    return bot
+
+
+def agent(uid, action):
+    label = f"{name(uid)} {action}"
+    opts = ("--limit", "100") if action == "read" else ()
+    data = cli(label, "agent", action, "orca_session_id:" + uid, *opts)
+    require(data.get("orcaSessionId") == uid and data.get("kind") == "chat",
+            f"{label} 對話身分不符")
+    safety(data, uid)
+    if action == "show":
+        return rows(data, "places", label)
+    require(data.get("source") == "chat" and data.get("state") == "done",
+            f"{label} 歷史未確認完成")
+    entries = rows(data, "entries", label)
+    require(not any(draft(e) or e.get("kind") == "draft" for e in entries),
+            f"{label} 有草稿訊號，請手動確認")
+    marker = r"(?<![A-Za-z0-9_-])" + TARGETS[uid][1] + r"(?![A-Za-z0-9_-])"
+    require(any(e.get("kind") == "message" and e.get("role") in ("user", "assistant")
+                and isinstance(e.get("text"), str) and re.search(marker, e["text"])
+                for e in entries), f"{label} 最近可讀歷史缺少驗證碼")
+    require(not any(e.get("pending") for e in entries), f"{label} 有待處理項目")
+    return entries
+
+
+def inspect(previous=None):
+    bot = roster()
+    jobs = {"list": (cli, "工作區清單", "agent", "list", "--worktree", WORKTREE)}
+    jobs.update({uid: (agent, uid, "show") for uid in (HOME, *TARGETS)})
+    jobs.update({("history", uid): (agent, uid, "read") for uid in TARGETS})
+    result = batch(jobs)
+    listing = result["list"]
+    require(not listing.get("truncated"), "工作區清單不完整")
+    agents = rows(listing, "agents", "工作區")
+    panes = {}
+    for uid in (HOME, *TARGETS):
+        places = result[uid]
+        listed = [a for a in agents if a.get("orcaSessionId") == uid]
+        require(len(places) == len(listed) <= 1, f"{name(uid)} 位置重複或兩份清單不一致")
+        if not places:
+            require(previous is None and uid != HOME, f"{name(uid)} 缺少本機位置")
+            continue
+        for place in (places[0], listed[0]):
+            safety(place, uid)
+            require(place.get("orcaSessionId") == uid and place.get("kind") == "chat"
+                    and place.get("worktreeId") == WORKTREE and place.get("hostId") == "local",
+                    f"{name(uid)} 位置不屬於指定本機工作區")
+            require(uid == HOME or place.get("state") == "done", f"{name(uid)} 位置未確認閒置")
+        pane = places[0].get("paneKey")
+        require(isinstance(pane, str) and pane and pane == listed[0].get("paneKey")
+                and sum(a.get("paneKey") == pane for a in agents) == 1,
+                f"{name(uid)} 位置識別不符或重複")
+        panes[uid] = pane
+    history = {uid: result["history", uid] for uid in TARGETS}
+    if previous:
+        require((bot, panes[HOME]) == previous[:2], "bot 或 Home 位置改變")
+        for uid in TARGETS:
+            require(history[uid] == previous[2][uid], f"{name(uid)} 可讀歷史前後不一致")
+    return bot, panes[HOME], history
+
+
+def reopen(uid, bot):
+    label = name(uid) + " 開頁"
+    result = cli(label, "bot", "chats", "open", uid, "--bot", BOT)
+    require(result.get("bot") == bot and result.get("chatId") == uid
+            and result.get("sessionId") == uid and result.get("focused") is False
+            and result.get("title", name(uid)) == name(uid), f"{label} 回傳身分或焦點不符")
+    safety(result, uid)
+
+
+def main(args):
+    if args in (["--help"], ["-h"]):
+        print(HELP)
+        return 0
+    if args == ["--version"]:
+        print(VERSION)
+        return 0
+    if args not in ([], ["--check"]):
+        print("錯誤：參數不符，請執行 tab-recall --help", file=sys.stderr)
+        return 2
+    start = time.monotonic()
+    times = dict.fromkeys(("預檢", "開頁", "驗證"), "未執行")
+    phase, since = "預檢", start
+    opening = False
+    try:
+        with open(__file__, "rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise Stop("無法取得執行鎖，請確認沒有另一份程序正在執行") from None
+            device()
+            previous = inspect()
+            print("預檢通過，三頁身分、可讀歷史、閒置狀態及 Home 已核對。", flush=True)
+            print("CLI 無法確認畫面、實際焦點或未回報的草稿。", flush=True)
+            if args:
+                print("唯讀檢查完成，未發出開頁要求。")
+                return 0
+            times[phase] = f"{time.monotonic() - since:.3f} 秒"
+            phase, since, opening = "開頁", time.monotonic(), True
+            errors = []
+            try:
+                batch({uid: (reopen, uid, previous[0]) for uid in TARGETS})
+            except Stop as error:
+                errors.append(str(error))
+            times[phase] = f"{time.monotonic() - since:.3f} 秒"
+            phase, since = "驗證", time.monotonic()
+            try:
+                inspect(previous)
+            except Stop as error:
+                errors.append(str(error))
+            if errors:
+                raise Stop("／".join(errors))
+            print("CLI 核驗通過，三頁各有一個本機位置，開頁均回報未聚焦，可讀歷史與 Home 位置一致。")
+            return 0
+    except (Exception, KeyboardInterrupt) as error:
+        detail = str(error) if isinstance(error, Stop) else "程序中斷或資料格式異常"
+        print(f"錯誤：{detail}", file=sys.stderr)
+        if opening:
+            print("可能已有部分頁面開啟，請手動確認。未嘗試關頁。", file=sys.stderr)
+        return 1
+    finally:
+        end = time.monotonic()
+        times[phase] = f"{end - since:.3f} 秒"
+        print("　".join(f"{key} {value}" for key, value in times.items()) + f"　整體 {end - start:.3f} 秒")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

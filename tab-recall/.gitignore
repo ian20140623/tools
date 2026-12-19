@@ -1,0 +1,12 @@
+# Only public sources belong here. Keep settings and rebuilt trees outside Git.
+*
+!.gitignore
+!README.md
+!log_chronological.md
+!scripts/
+!scripts/build.py
+!scripts/test.py
+!scripts/tab-recall.in
+!scripts/release.py.in
+!scripts/test_offline.py.in
+!scripts/test_release.py.in
